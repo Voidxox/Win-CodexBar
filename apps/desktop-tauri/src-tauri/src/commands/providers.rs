@@ -654,6 +654,22 @@ fn notify_usage_thresholds(
                     token_accounts,
                     settings,
                 );
+                if provider == ProviderId::Codex {
+                    let expiries = snapshot
+                        .extra_rate_windows
+                        .iter()
+                        .find(|extra| extra.id == "reset-credits")
+                        .and_then(|extra| extra.reset_credits.as_ref())
+                        .into_iter()
+                        .flat_map(|details| details.credits.iter())
+                        .filter_map(|credit| credit.expires_at.as_deref())
+                        .filter_map(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                        .map(|date| date.with_timezone(&chrono::Utc))
+                        .collect::<Vec<_>>();
+                    guard
+                        .notification_manager
+                        .check_reset_credit_expiry(&account, &expiries, settings);
+                }
             }
         }
     }

@@ -128,6 +128,8 @@ pub struct NotificationManager {
     /// Track previous session percent for depleted/restored transitions (per account)
     previous_session_percent: std::collections::HashMap<SessionTransitionKey, f64>,
     predictive_warning_keys: std::collections::HashSet<PredictiveWarningKey>,
+    /// Codex account identity + expiry timestamp pairs already announced.
+    reset_credit_expiry_notifications: std::collections::HashSet<(String, DateTime<Utc>)>,
 }
 
 impl NotificationManager {
@@ -136,7 +138,92 @@ impl NotificationManager {
             sent_notifications: std::collections::HashSet::new(),
             previous_session_percent: std::collections::HashMap::new(),
             predictive_warning_keys: std::collections::HashSet::new(),
+            reset_credit_expiry_notifications: std::collections::HashSet::new(),
         }
+    }
+
+    /// Record the current earned-reset inventory and return a notification
+    /// summary only when at least one credit newly enters the strict <24h lane.
+    pub fn record_reset_credit_expiry_observation(
+        &mut self,
+        enabled: bool,
+        account: &str,
+        expiries: &[DateTime<Utc>],
+        now: DateTime<Utc>,
+    ) -> Option<(usize, DateTime<Utc>)> {
+        if !enabled {
+            self.reset_credit_expiry_notifications
+                .retain(|(existing_account, _)| existing_account != account);
+            return None;
+        }
+
+        self.reset_credit_expiry_notifications
+            .retain(|(existing_account, expiry)| {
+                existing_account != account || (*expiry > now && expiries.contains(expiry))
+            });
+        let mut urgent = expiries
+            .iter()
+            .copied()
+            .filter(|expiry| *expiry > now && *expiry - now < chrono::Duration::hours(24))
+            .collect::<Vec<_>>();
+        urgent.sort_unstable();
+        urgent.dedup();
+        let has_new = urgent.iter().any(|expiry| {
+            !self
+                .reset_credit_expiry_notifications
+                .contains(&(account.to_string(), *expiry))
+        });
+        if !has_new {
+            return None;
+        }
+        for expiry in &urgent {
+            self.reset_credit_expiry_notifications
+                .insert((account.to_string(), *expiry));
+        }
+        urgent
+            .first()
+            .copied()
+            .map(|nearest| (urgent.len(), nearest))
+    }
+
+    /// Send one localized, deduplicated toast when earned reset credits are
+    /// less than 24 hours from expiry. This path is informational and read-only.
+    pub fn check_reset_credit_expiry(
+        &mut self,
+        account: &str,
+        expiries: &[DateTime<Utc>],
+        settings: &Settings,
+    ) {
+        let now = Utc::now();
+        let Some((count, nearest)) = self.record_reset_credit_expiry_observation(
+            settings.show_notifications,
+            account,
+            expiries,
+            now,
+        ) else {
+            return;
+        };
+
+        let total_minutes = (nearest - now).num_minutes().max(0) + 1;
+        let days = total_minutes / 1_440;
+        let hours = (total_minutes % 1_440) / 60;
+        let minutes = total_minutes % 60;
+        let remaining = locale::format_locale(
+            settings.ui_language,
+            LocaleKey::ResetCreditRemaining,
+            &[&days.to_string(), &hours.to_string(), &minutes.to_string()],
+        );
+        let title = locale::get_text(
+            settings.ui_language,
+            LocaleKey::ResetCreditExpiryNotificationTitle,
+        );
+        let body = locale::format_locale(
+            settings.ui_language,
+            LocaleKey::ResetCreditExpiryNotificationBody,
+            &[&count.to_string(), &remaining],
+        );
+        self.show_toast(&title, &body);
+        play_alert(AlertSound::Warning, settings);
     }
 
     pub fn record_predictive_observation(
@@ -615,6 +702,67 @@ mod tests {
 
     fn window(now: DateTime<Utc>, offset: Duration, minutes: u32) -> RateWindow {
         RateWindow::with_details(60.0, Some(minutes), Some(now + offset), None)
+    }
+
+    #[test]
+    fn reset_credit_expiry_warns_once_inside_strict_twenty_four_hours() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut manager = NotificationManager::new();
+        let at_boundary = now + Duration::hours(24);
+        let urgent = now + Duration::hours(23) + Duration::minutes(59);
+        let later = now + Duration::days(2);
+
+        assert!(
+            manager
+                .record_reset_credit_expiry_observation(
+                    true,
+                    "account-a",
+                    &[at_boundary, later],
+                    now,
+                )
+                .is_none()
+        );
+        assert_eq!(
+            manager.record_reset_credit_expiry_observation(
+                true,
+                "account-a",
+                &[urgent, later],
+                now,
+            ),
+            Some((1, urgent))
+        );
+        assert!(
+            manager
+                .record_reset_credit_expiry_observation(true, "account-a", &[urgent, later], now,)
+                .is_none()
+        );
+        assert_eq!(
+            manager.record_reset_credit_expiry_observation(true, "account-b", &[urgent], now,),
+            Some((1, urgent))
+        );
+    }
+
+    #[test]
+    fn disabling_reset_credit_notifications_rearms_the_account() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let urgent = now + Duration::hours(1);
+        let mut manager = NotificationManager::new();
+
+        assert!(
+            manager
+                .record_reset_credit_expiry_observation(true, "account-a", &[urgent], now)
+                .is_some()
+        );
+        assert!(
+            manager
+                .record_reset_credit_expiry_observation(false, "account-a", &[urgent], now)
+                .is_none()
+        );
+        assert!(
+            manager
+                .record_reset_credit_expiry_observation(true, "account-a", &[urgent], now)
+                .is_some()
+        );
     }
 
     #[test]

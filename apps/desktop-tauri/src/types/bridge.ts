@@ -377,6 +377,18 @@ export interface RateWindowSnapshot {
   reserveEtaSeconds?: number | null;
 }
 
+export interface RateLimitResetCreditSnapshot {
+  grantedAt: string | null;
+  expiresAt: string | null;
+}
+
+export interface RateLimitResetCreditsSnapshot {
+  /** Authoritative total reported by the backend. */
+  availableCount: number;
+  /** Display-safe rows only; opaque credit IDs never cross the bridge. */
+  credits: RateLimitResetCreditSnapshot[];
+}
+
 export interface CostSnapshotBridge {
   used: number;
   limit: number | null;
@@ -421,6 +433,7 @@ export interface ProviderUsageSnapshot {
     id: string;
     title: string;
     window: RateWindowSnapshot;
+    resetCredits?: RateLimitResetCreditsSnapshot | null;
   }>;
   cost: CostSnapshotBridge | null;
   planName: string | null;

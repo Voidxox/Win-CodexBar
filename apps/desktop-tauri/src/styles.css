@@ -4006,6 +4006,125 @@ html:has(.menu-surface--tray) {
   font-weight: 600;
   color: var(--provider-status-error);
 }
+
+.reset-credits {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.reset-credits__header,
+.reset-credit__title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.reset-credits__count {
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.reset-credits__list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.reset-credit {
+  padding: 8px 9px;
+  border: 1px solid var(--usage-bar-track);
+  border-radius: 8px;
+  background: var(--surface-elevated);
+}
+
+.reset-credit[data-urgency="warning"] {
+  border-color: color-mix(in srgb, var(--usage-bar-high) 72%, transparent);
+  background: color-mix(in srgb, var(--usage-bar-high) 10%, var(--surface-elevated));
+}
+
+.reset-credit[data-urgency="critical"],
+.reset-credit[data-urgency="expired"] {
+  border-color: color-mix(in srgb, var(--provider-status-error) 76%, transparent);
+  background: color-mix(in srgb, var(--provider-status-error) 10%, var(--surface-elevated));
+}
+
+.reset-credit__title-row strong {
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.reset-credit__badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--usage-bar-high) 18%, transparent);
+  color: var(--usage-bar-high);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.reset-credit[data-urgency="critical"] .reset-credit__badge,
+.reset-credit[data-urgency="expired"] .reset-credit__badge {
+  background: color-mix(in srgb, var(--provider-status-error) 18%, transparent);
+  color: var(--provider-status-error);
+}
+
+.reset-credit__times {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 6px 0 0;
+}
+
+.reset-credit__times > div {
+  display: grid;
+  grid-template-columns: minmax(56px, auto) 1fr;
+  gap: 8px;
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.reset-credit__times dt {
+  color: var(--text-secondary);
+}
+
+.reset-credit__times dd {
+  margin: 0;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.reset-credit[data-urgency="warning"] .reset-credit__remaining dd {
+  color: var(--usage-bar-high);
+  font-weight: 600;
+}
+
+.reset-credit[data-urgency="critical"] .reset-credit__remaining dd,
+.reset-credit[data-urgency="expired"] .reset-credit__remaining dd {
+  color: var(--provider-status-error);
+  font-weight: 700;
+}
+
+.reset-credits__partial {
+  margin: 0;
+  color: var(--provider-status-stale);
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.reset-credits__empty {
+  margin: 2px 0 0;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
 .menu-metric__reserve {
   opacity: 0.7;
   font-size: 10px;

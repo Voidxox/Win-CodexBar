@@ -83,6 +83,7 @@ version.env
 .stfolder-win-codexbar/
 
 # VM proof artifacts (screenshots/captures from Windows VM sessions)
+artifacts/reset-credit-proof/
 win11-*.png
 win11-*.ppm
 win11-*.json

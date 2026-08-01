@@ -110,10 +110,16 @@ export function useProviders(options: UseProvidersOptions = {}): UseProvidersRes
   const refresh = useCallback(() => {
     if (refreshingRef.current) return;
     refreshingRef.current = true;
-    refreshProviders().catch(() => {
-      refreshingRef.current = false;
-      setRefreshingProviderIds(new Set());
-    });
+    refreshProviders()
+      .catch(() => {
+        setRefreshingProviderIds(new Set());
+      })
+      .finally(() => {
+        // The backend may intentionally no-op when another window already owns
+        // the refresh. In that case no refresh-complete event is emitted, so
+        // always release this window's local click guard when the command ends.
+        refreshingRef.current = false;
+      });
   }, []);
 
   useEffect(() => {

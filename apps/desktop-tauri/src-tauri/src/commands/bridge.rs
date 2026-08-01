@@ -71,6 +71,21 @@ pub struct NamedRateWindowSnapshot {
     pub id: String,
     pub title: String,
     pub window: RateWindowSnapshot,
+    pub reset_credits: Option<RateLimitResetCreditsSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitResetCreditSnapshot {
+    pub granted_at: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitResetCreditsSnapshot {
+    pub available_count: u32,
+    pub credits: Vec<RateLimitResetCreditSnapshot>,
 }
 
 /// Pace prediction snapshot for tray/bridge display.
@@ -212,6 +227,19 @@ impl ProviderUsageSnapshot {
                     id: extra.id.clone(),
                     title: extra.title.clone(),
                     window: RateWindowSnapshot::from_rate_window(&extra.window),
+                    reset_credits: extra.reset_credits.as_ref().map(|details| {
+                        RateLimitResetCreditsSnapshot {
+                            available_count: details.available_count,
+                            credits: details
+                                .credits
+                                .iter()
+                                .map(|credit| RateLimitResetCreditSnapshot {
+                                    granted_at: credit.granted_at.map(|dt| dt.to_rfc3339()),
+                                    expires_at: credit.expires_at.map(|dt| dt.to_rfc3339()),
+                                })
+                                .collect(),
+                        }
+                    }),
                 })
                 .collect(),
             cost: result.cost.as_ref().map(|c| CostSnapshotBridge {

@@ -44,6 +44,12 @@ pub struct NamedRateWindow {
     pub id: String,
     pub title: String,
     pub window: RateWindow,
+
+    /// Optional earned reset-credit detail for providers that expose it.
+    /// Only display-safe timestamps and the authoritative available count are
+    /// retained; opaque credit IDs are deliberately not carried into snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<RateLimitResetCredits>,
 }
 
 impl NamedRateWindow {
@@ -52,8 +58,33 @@ impl NamedRateWindow {
             id: id.into(),
             title: title.into(),
             window,
+            reset_credits: None,
         }
     }
+
+    pub fn with_reset_credits(mut self, reset_credits: RateLimitResetCredits) -> Self {
+        self.reset_credits = Some(reset_credits);
+        self
+    }
+}
+
+/// Display-safe details for one earned rate-limit reset credit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimitResetCredit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub granted_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Earned reset-credit inventory attached to a provider usage snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimitResetCredits {
+    /// Backend-reported total. It may exceed `credits.len()` when the backend
+    /// caps detailed rows, so the UI can disclose partial detail honestly.
+    pub available_count: u32,
+    #[serde(default)]
+    pub credits: Vec<RateLimitResetCredit>,
 }
 
 /// A snapshot of usage data for a provider at a point in time
@@ -137,6 +168,12 @@ impl UsageSnapshot {
     ) -> Self {
         self.extra_rate_windows
             .push(NamedRateWindow::new(id, title, window));
+        self
+    }
+
+    /// Builder pattern: append a fully described extra usage window.
+    pub fn with_named_rate_window(mut self, window: NamedRateWindow) -> Self {
+        self.extra_rate_windows.push(window);
         self
     }
 

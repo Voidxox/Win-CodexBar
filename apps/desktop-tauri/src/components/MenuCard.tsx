@@ -63,7 +63,11 @@ function localizeWindowLabel(
   raw: string | undefined,
   t: (key: LocaleKey) => string,
 ): string {
-  if (raw?.trim().toLowerCase() === "weekly") {
+  const normalized = raw?.trim().toLowerCase();
+  if (normalized === "session") {
+    return t("ProviderSessionLabel");
+  }
+  if (normalized === "weekly") {
     return t("ProviderWeeklyLabel");
   }
   return raw ?? "";
@@ -151,7 +155,9 @@ export default function MenuCard({
       : [
           {
             id: "primary",
-            label: provider.primaryLabel ?? t("DetailWindowPrimary"),
+            label:
+              localizeWindowLabel(provider.primaryLabel, t) ||
+              t("DetailWindowPrimary"),
             snap: provider.primary,
           },
         ]),
@@ -178,9 +184,10 @@ export default function MenuCard({
   for (const extra of provider.extraRateWindows ?? []) {
     metrics.push({
       id: `extra-${extra.id}`,
-      label: extra.title,
+      label: extra.id === "reset-credits" ? t("ResetCreditsTitle") : extra.title,
       snap: extra.window,
       resetFormatMode: extra.id === "reset-credits" ? "expires" : "reset",
+      resetCredits: extra.resetCredits,
     });
   }
   const visibleMetrics = compactMetrics ? metrics.slice(0, 2) : metrics;

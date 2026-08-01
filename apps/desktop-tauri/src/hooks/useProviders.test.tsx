@@ -276,6 +276,19 @@ describe("useProviders", () => {
     expect(tauriMocks.refreshProviders).toHaveBeenCalledTimes(1);
   });
 
+  it("allows a retry when a forced refresh resolves without lifecycle events", async () => {
+    const { result } = renderHook(() => useProviders());
+    await waitFor(() => {
+      expect(tauriMocks.refreshProvidersIfStale).toHaveBeenCalledTimes(1);
+    });
+
+    act(() => result.current.refresh());
+    await act(async () => {});
+    act(() => result.current.refresh());
+
+    expect(tauriMocks.refreshProviders).toHaveBeenCalledTimes(2);
+  });
+
   it("reports cached data when cached providers are loaded", async () => {
     tauriMocks.getCachedProviders.mockResolvedValue([
       {

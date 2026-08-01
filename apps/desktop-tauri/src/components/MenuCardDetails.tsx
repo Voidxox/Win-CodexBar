@@ -5,6 +5,7 @@ import type {
   ProviderChartData,
   ProviderLocalUsageSummary,
   ProviderUsageSnapshot,
+  RateLimitResetCreditsSnapshot,
   RateWindowSnapshot,
   SessionEquivalentForecastSnapshot,
 } from "../types/bridge";
@@ -19,6 +20,7 @@ import { paceCategory } from "../surfaces/tray/paceCategory";
 import { SimpleBarChart, StackedBarChart } from "./MiniBarChart";
 import { getPaceBudget, type PaceBudget } from "../lib/paceBudget";
 import PaceDetailsChart from "./PaceDetailsChart";
+import ResetCreditDetails from "./ResetCreditDetails";
 
 /** Format a reserve description from raw pace data at render time. */
 function formatReserveDescription(
@@ -249,6 +251,7 @@ export interface MetricEntry {
   snap: RateWindowSnapshot;
   resetFormatMode?: ResetTimeFormatMode;
   sessionEquivalentForecast?: SessionEquivalentForecastSnapshot | null;
+  resetCredits?: RateLimitResetCreditsSnapshot | null;
 }
 
 type MetricPaceView =
@@ -410,7 +413,7 @@ export interface MenuCardPresence {
   hasCostHistory: boolean;
   hasCreditsHistory: boolean;
   hasUsageBreakdown: boolean;
-  localUsage: ProviderUsageSnapshot["localUsage"] | null;
+  localUsage: ProviderLocalUsageSummary | null;
   wayfinderUsage: ProviderUsageSnapshot["wayfinderUsage"] | null;
   hasDetails: boolean;
 }
@@ -499,22 +502,26 @@ export default function MenuCardDetails({
       {!provider.error && hasMetrics && (
         <section className="menu-card__group menu-card__metrics">
           {metrics.map((m) => (
-            <MetricRow
-              key={m.id}
-              title={m.label}
-              snap={m.snap}
-              exhaustedLabel={t("DetailWindowExhausted")}
-              display={display}
-              expanded={expandedPaceWindow === m.id}
-              resetFormatMode={m.resetFormatMode}
-              sessionEquivalentForecast={m.sessionEquivalentForecast}
-              onToggleExpanded={() => {
-                setExpandedPaceWindow((current) =>
-                  current === m.id ? null : m.id,
-                );
-                requestAnimationFrame(() => onLayoutChange?.());
-              }}
-            />
+            m.resetCredits ? (
+              <ResetCreditDetails key={m.id} details={m.resetCredits} />
+            ) : (
+              <MetricRow
+                key={m.id}
+                title={m.label}
+                snap={m.snap}
+                exhaustedLabel={t("DetailWindowExhausted")}
+                display={display}
+                expanded={expandedPaceWindow === m.id}
+                resetFormatMode={m.resetFormatMode}
+                sessionEquivalentForecast={m.sessionEquivalentForecast}
+                onToggleExpanded={() => {
+                  setExpandedPaceWindow((current) =>
+                    current === m.id ? null : m.id,
+                  );
+                  requestAnimationFrame(() => onLayoutChange?.());
+                }}
+              />
+            )
           ))}
         </section>
       )}

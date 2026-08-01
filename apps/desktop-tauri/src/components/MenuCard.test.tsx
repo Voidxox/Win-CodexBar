@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const tauriMocks = vi.hoisted(() => ({
@@ -125,6 +125,21 @@ describe("MenuCard", () => {
         NextExpiresInMinutes: "Next expires in {}m",
         NextExpiresInDaysHours: "Next expires in {}d {}h",
         NextExpiresDueNow: "Expires now",
+        ResetCreditsTitle: "Reset credits",
+        ResetCreditsAvailableCount: "{} available",
+        ResetCreditsEmpty: "No reset credits available",
+        ResetCreditLabel: "Reset credit #{}",
+        ResetCreditGrantedAt: "Granted",
+        ResetCreditExpiresAt: "Expires",
+        ResetCreditRemainingLabel: "Time left",
+        ResetCreditRemaining: "{}d {}h {}m remaining",
+        ResetCreditExpiringSoon: "Expiring soon",
+        ResetCreditAttention: "Attention",
+        ResetCreditUnknownTime: "Unknown",
+        ResetCreditChinaTime: "China time",
+        ResetCreditDetailsIncomplete:
+          "Server reports {} available; {} detail row(s) returned",
+        ProviderSessionLabel: "Current session",
         WayfinderGatewayStatus: "Gateway",
         WayfinderModels: "Models",
         WayfinderRequests: "Requests",
@@ -306,6 +321,233 @@ describe("MenuCard", () => {
     expect(await screen.findByText("2 reset credits available")).toBeInTheDocument();
     expect(screen.queryByText(/Next expires in/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Resets in/)).not.toBeInTheDocument();
+  });
+
+  it("renders every reset credit in expiry order with China time and urgency", async () => {
+    const now = Date.now();
+    const criticalExpiry = new Date(now + 12 * 60 * 60 * 1000).toISOString();
+    const warningExpiry = new Date(now + 2 * 24 * 60 * 60 * 1000).toISOString();
+    const normalExpiry = new Date(now + 4 * 24 * 60 * 60 * 1000).toISOString();
+    const snapshot = provider(null, 20);
+    snapshot.providerId = "codex";
+    snapshot.displayName = "Codex";
+    snapshot.extraRateWindows = [
+      {
+        id: "reset-credits",
+        title: "Reset credits",
+        window: {
+          ...rateWindow(0, {
+            resetsAt: criticalExpiry,
+            resetDescription: "3 reset credits available",
+          }),
+          isInformational: true,
+        },
+        resetCredits: {
+          availableCount: 3,
+          credits: [
+            {
+              grantedAt: new Date(now - 3 * 24 * 60 * 60 * 1000).toISOString(),
+              expiresAt: normalExpiry,
+            },
+            {
+              grantedAt: new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString(),
+              expiresAt: warningExpiry,
+            },
+            {
+              grantedAt: new Date(now - 24 * 60 * 60 * 1000).toISOString(),
+              expiresAt: criticalExpiry,
+            },
+          ],
+        },
+      },
+    ];
+
+    const { container } = renderCard(snapshot);
+
+    expect(await screen.findByText("3 available")).toBeInTheDocument();
+    const rows = Array.from(container.querySelectorAll<HTMLElement>(".reset-credit"));
+    expect(rows).toHaveLength(3);
+    expect(rows.map((row) => row.dataset.urgency)).toEqual([
+      "critical",
+      "warning",
+      "normal",
+    ]);
+    expect(rows[0]).toHaveTextContent("Reset credit #1");
+    expect(rows[0]).toHaveTextContent("Expiring soon");
+    expect(rows[1]).toHaveTextContent("Attention");
+    expect(rows[0]).toHaveTextContent("China time");
+    expect(rows[0]).toHaveTextContent(/\d+d \d+h \d+m remaining/);
+  });
+
+  it("shows a localized empty state for a successful zero-card response", async () => {
+    const snapshot = provider(null, 20);
+    snapshot.providerId = "codex";
+    snapshot.extraRateWindows = [
+      {
+        id: "reset-credits",
+        title: "Reset credits",
+        window: {
+          ...rateWindow(0, { resetDescription: "0 reset credits available" }),
+          isInformational: true,
+        },
+        resetCredits: { availableCount: 0, credits: [] },
+      },
+    ];
+
+    renderCard(snapshot);
+
+    expect(await screen.findByText("0 available")).toBeInTheDocument();
+    expect(screen.getByText("No reset credits available")).toBeInTheDocument();
+    expect(screen.queryByText("0 reset credits available")).not.toBeInTheDocument();
+  });
+
+  it("removes a card and its expiring badge when it expires while open", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = Date.parse("2026-08-01T00:00:00Z");
+      vi.setSystemTime(now);
+      const snapshot = provider(null, 20);
+      snapshot.providerId = "codex";
+      snapshot.extraRateWindows = [
+        {
+          id: "reset-credits",
+          title: "Reset credits",
+          window: {
+            ...rateWindow(0, {
+              resetsAt: new Date(now + 1_000).toISOString(),
+              resetDescription: "1 reset credit available",
+            }),
+            isInformational: true,
+          },
+          resetCredits: {
+            availableCount: 1,
+            credits: [
+              {
+                grantedAt: new Date(now - 1_000).toISOString(),
+                expiresAt: new Date(now + 1_000).toISOString(),
+              },
+            ],
+          },
+        },
+      ];
+
+      renderCard(snapshot);
+      await act(async () => {});
+      expect(screen.getByText("Expiring soon")).toBeInTheDocument();
+      expect(screen.getByText("1 available")).toBeInTheDocument();
+
+      act(() => vi.advanceTimersByTime(1_050));
+
+      expect(screen.queryByText("Reset credit #1")).not.toBeInTheDocument();
+      expect(screen.queryByText("Expiring soon")).not.toBeInTheDocument();
+      expect(screen.getByText("0 available")).toBeInTheDocument();
+      expect(screen.getByText("No reset credits available")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("switches from attention to expiring soon only after crossing 24 hours", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = Date.parse("2026-08-01T00:00:00Z");
+      vi.setSystemTime(now);
+      const expiry = new Date(now + 24 * 60 * 60 * 1_000 + 250).toISOString();
+      const snapshot = provider(null, 20);
+      snapshot.providerId = "codex";
+      snapshot.extraRateWindows = [
+        {
+          id: "reset-credits",
+          title: "Reset credits",
+          window: {
+            ...rateWindow(0, {
+              resetsAt: expiry,
+              resetDescription: "1 reset credit available",
+            }),
+            isInformational: true,
+          },
+          resetCredits: {
+            availableCount: 1,
+            credits: [{ grantedAt: null, expiresAt: expiry }],
+          },
+        },
+      ];
+
+      renderCard(snapshot);
+      await act(async () => {});
+      expect(screen.getByText("Attention")).toBeInTheDocument();
+      expect(screen.queryByText("Expiring soon")).not.toBeInTheDocument();
+
+      act(() => vi.advanceTimersByTime(300));
+
+      expect(screen.queryByText("Attention")).not.toBeInTheDocument();
+      expect(screen.getByText("Expiring soon")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recomputes urgency immediately when refreshed details arrive", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = Date.parse("2026-08-01T00:00:00Z");
+      const expiry = new Date(now + 4 * 24 * 60 * 60 * 1_000).toISOString();
+      vi.setSystemTime(now);
+      const initial = provider(null, 20);
+      initial.providerId = "codex";
+      initial.extraRateWindows = [
+        {
+          id: "reset-credits",
+          title: "Reset credits",
+          window: {
+            ...rateWindow(0, {
+              resetsAt: expiry,
+              resetDescription: "1 reset credit available",
+            }),
+            isInformational: true,
+          },
+          resetCredits: {
+            availableCount: 1,
+            credits: [{ grantedAt: null, expiresAt: expiry }],
+          },
+        },
+      ];
+      const rendered = renderCard(initial);
+      await act(async () => {});
+      expect(screen.queryByText("Attention")).not.toBeInTheDocument();
+
+      vi.setSystemTime(now + 2 * 24 * 60 * 60 * 1_000);
+      const refreshed = {
+        ...initial,
+        updatedAt: new Date().toISOString(),
+        extraRateWindows: initial.extraRateWindows.map((window) => ({
+          ...window,
+          resetCredits: window.resetCredits
+            ? { ...window.resetCredits, credits: [...window.resetCredits.credits] }
+            : null,
+        })),
+      };
+      rendered.rerender(
+        <LocaleProvider>
+          <MenuCard
+            provider={refreshed}
+            display={{ hideEmail: false, resetTimeRelative: true }}
+          />
+        </LocaleProvider>,
+      );
+      await act(async () => {});
+
+      expect(screen.getByText("Attention")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("localizes the raw primary Session label", async () => {
+    renderCard(provider(null, 20));
+
+    expect(await screen.findByText("Current session")).toBeInTheDocument();
+    expect(screen.queryByText("Session")).not.toBeInTheDocument();
   });
 
   it("renders Wayfinder telemetry without quota or identity rows", async () => {

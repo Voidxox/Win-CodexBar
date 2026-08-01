@@ -2,7 +2,10 @@
 //!
 //! Uses OAuth tokens stored by the Codex CLI in ~/.codex/auth.json
 
-use crate::core::{CostSnapshot, NamedRateWindow, ProviderError, RateWindow, UsageSnapshot};
+use crate::core::{
+    CostSnapshot, NamedRateWindow, ProviderError, RateLimitResetCredit, RateLimitResetCredits,
+    RateWindow, UsageSnapshot,
+};
 use chrono::{DateTime, TimeZone, Utc};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -106,11 +109,9 @@ impl CodexApi {
             .map_err(|e| ProviderError::Parse(e.to_string()))?;
 
         let (mut usage, cost) = self.build_result_from_json(&json)?;
-        if let Ok(reset_credits) = self.fetch_rate_limit_reset_credits(&creds, &base_url).await
-            && reset_credits.available_count > 0
-        {
-            let window = reset_credits_rate_window(&reset_credits, Utc::now());
-            usage = usage.with_extra_rate_window("reset-credits", "Reset credits", window);
+        if let Ok(reset_credits) = self.fetch_rate_limit_reset_credits(&creds, &base_url).await {
+            let window = reset_credits_named_window(&reset_credits, Utc::now());
+            usage = usage.with_named_rate_window(window);
         }
         Ok((usage, cost))
     }
@@ -657,19 +658,63 @@ struct SpendControlLimitSnapshot {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct ResetCredit {
+struct ResetCreditResponse {
     #[serde(default)]
     status: Option<String>,
-    #[serde(default)]
-    expires_at: Option<String>,
+    #[serde(
+        default,
+        alias = "grantedAt",
+        alias = "created_at",
+        alias = "createdAt"
+    )]
+    granted_at: Option<ResetCreditTimestamp>,
+    #[serde(default, alias = "expiresAt")]
+    expires_at: Option<ResetCreditTimestamp>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct ResetCredits {
     #[serde(default)]
-    credits: Vec<ResetCredit>,
-    #[serde(default)]
+    credits: Vec<ResetCreditResponse>,
+    #[serde(default, alias = "availableCount")]
     available_count: u32,
+}
+
+/// The private endpoint currently uses RFC 3339 strings while the supported
+/// Codex app-server surface uses Unix seconds. Accept both shapes so a backend
+/// representation change cannot silently hide reset-card details.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ResetCreditTimestamp {
+    Text(String),
+    Seconds(i64),
+}
+
+impl ResetCreditTimestamp {
+    fn to_datetime(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Text(raw) => DateTime::parse_from_rfc3339(raw)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc))
+                .or_else(|| {
+                    raw.parse::<i64>()
+                        .ok()
+                        .and_then(timestamp_to_datetime_value)
+                }),
+            Self::Seconds(value) => timestamp_to_datetime_value(*value),
+        }
+    }
+}
+
+fn timestamp_to_datetime_value(value: i64) -> Option<DateTime<Utc>> {
+    // Be tolerant of Unix milliseconds even though current Codex surfaces use
+    // seconds. Values beyond year 33658 are unambiguously millisecond-shaped.
+    let seconds = if value.unsigned_abs() >= 1_000_000_000_000 {
+        value / 1_000
+    } else {
+        value
+    };
+    DateTime::from_timestamp(seconds, 0)
 }
 
 fn decode_reset_credits(data: &[u8]) -> Result<ResetCredits, ProviderError> {
@@ -677,40 +722,64 @@ fn decode_reset_credits(data: &[u8]) -> Result<ResetCredits, ProviderError> {
         .map_err(|e| ProviderError::Parse(format!("Failed to parse Codex reset credits: {e}")))
 }
 
-fn parse_credit_expiry(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
-}
-
-fn is_available_credit(credit: &ResetCredit) -> bool {
+fn is_available_credit(credit: &ResetCreditResponse) -> bool {
     match credit.status.as_deref() {
         None | Some("") => true,
         Some(status) => status.eq_ignore_ascii_case("available"),
     }
 }
 
-fn next_available_reset_credit_expiry(
-    credits: &[ResetCredit],
+fn available_reset_credit_details(
+    reset: &ResetCredits,
     now: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
-    credits
+) -> RateLimitResetCredits {
+    let mut credits = reset
+        .credits
         .iter()
         .filter(|credit| is_available_credit(credit))
-        .filter_map(|credit| credit.expires_at.as_deref().and_then(parse_credit_expiry))
-        .filter(|expires_at| *expires_at > now)
-        .min()
+        .filter_map(|credit| {
+            let expires_at = credit
+                .expires_at
+                .as_ref()
+                .and_then(ResetCreditTimestamp::to_datetime);
+            if expires_at.is_some_and(|expires_at| expires_at <= now) {
+                return None;
+            }
+            Some(RateLimitResetCredit {
+                granted_at: credit
+                    .granted_at
+                    .as_ref()
+                    .and_then(ResetCreditTimestamp::to_datetime),
+                expires_at,
+            })
+        })
+        .collect::<Vec<_>>();
+    credits.sort_by(|left, right| match (left.expires_at, right.expires_at) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    RateLimitResetCredits {
+        available_count: reset.available_count,
+        credits,
+    }
 }
 
-fn reset_credits_rate_window(reset: &ResetCredits, now: DateTime<Utc>) -> RateWindow {
+fn reset_credits_named_window(reset: &ResetCredits, now: DateTime<Utc>) -> NamedRateWindow {
     let description = format!(
         "{} reset credit{} available",
         reset.available_count,
         if reset.available_count == 1 { "" } else { "s" }
     );
+    let details = available_reset_credit_details(reset, now);
     let mut window = RateWindow::informational(description);
-    window.resets_at = next_available_reset_credit_expiry(&reset.credits, now);
-    window
+    window.resets_at = details
+        .credits
+        .iter()
+        .filter_map(|credit| credit.expires_at)
+        .min();
+    NamedRateWindow::new("reset-credits", "Reset credits", window).with_reset_credits(details)
 }
 
 impl CreditDetails {
@@ -923,75 +992,104 @@ mod tests {
     #[test]
     fn decodes_reset_credits() {
         let credits = decode_reset_credits(
-            br#"{"available_count":2,"credits":[{"id":"a","status":"available","expires_at":"2026-08-01T12:00:00Z"}]}"#,
+            br#"{"availableCount":2,"credits":[{"id":"a","status":"available","grantedAt":1785499200,"expiresAt":"2026-08-01T12:00:00Z"}]}"#,
         )
         .expect("reset credits");
         assert_eq!(credits.available_count, 2);
         assert_eq!(credits.credits.len(), 1);
         assert_eq!(credits.credits[0].status.as_deref(), Some("available"));
         assert_eq!(
-            credits.credits[0].expires_at.as_deref(),
-            Some("2026-08-01T12:00:00Z")
+            credits.credits[0]
+                .granted_at
+                .as_ref()
+                .and_then(ResetCreditTimestamp::to_datetime),
+            DateTime::from_timestamp(1_785_499_200, 0)
+        );
+        assert_eq!(
+            credits.credits[0]
+                .expires_at
+                .as_ref()
+                .and_then(ResetCreditTimestamp::to_datetime),
+            DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc))
         );
     }
 
     #[test]
-    fn next_expiry_picks_soonest_available() {
+    fn available_details_are_sorted_by_expiry() {
         let now = DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let credits = vec![
-            ResetCredit {
-                status: Some("available".into()),
-                expires_at: Some("2026-07-10T00:00:00Z".into()),
-            },
-            ResetCredit {
-                status: Some("available".into()),
-                expires_at: Some("2026-07-05T00:00:00Z".into()),
-            },
-            ResetCredit {
-                status: Some("available".into()),
-                expires_at: Some("2026-07-20T00:00:00Z".into()),
-            },
-        ];
-        let expiry = next_available_reset_credit_expiry(&credits, now).expect("expiry");
+        let reset = ResetCredits {
+            available_count: 3,
+            credits: vec![
+                ResetCreditResponse {
+                    status: Some("available".into()),
+                    granted_at: Some(ResetCreditTimestamp::Text("2026-06-10T00:00:00Z".into())),
+                    expires_at: Some(ResetCreditTimestamp::Text("2026-07-10T00:00:00Z".into())),
+                },
+                ResetCreditResponse {
+                    status: Some("available".into()),
+                    granted_at: Some(ResetCreditTimestamp::Text("2026-06-05T00:00:00Z".into())),
+                    expires_at: Some(ResetCreditTimestamp::Text("2026-07-05T00:00:00Z".into())),
+                },
+                ResetCreditResponse {
+                    status: Some("available".into()),
+                    granted_at: None,
+                    expires_at: None,
+                },
+            ],
+        };
+        let details = available_reset_credit_details(&reset, now);
+        assert_eq!(details.available_count, 3);
+        assert_eq!(details.credits.len(), 3);
         assert_eq!(
-            expiry,
+            details.credits[0].expires_at,
             DateTime::parse_from_rfc3339("2026-07-05T00:00:00Z")
-                .unwrap()
-                .with_timezone(&Utc)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc))
         );
+        assert!(details.credits[2].expires_at.is_none());
     }
 
     #[test]
-    fn next_expiry_skips_past_and_non_available() {
+    fn available_details_skip_past_and_non_available() {
         let now = DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let credits = vec![
-            ResetCredit {
-                status: Some("available".into()),
-                expires_at: Some("2026-06-01T00:00:00Z".into()),
-            },
-            ResetCredit {
-                status: Some("used".into()),
-                expires_at: Some("2026-07-03T00:00:00Z".into()),
-            },
-            ResetCredit {
-                status: Some("AVAILABLE".into()),
-                expires_at: Some("2026-07-08T00:00:00Z".into()),
-            },
-            ResetCredit {
-                status: None,
-                expires_at: Some("2026-07-09T00:00:00Z".into()),
-            },
-        ];
-        let expiry = next_available_reset_credit_expiry(&credits, now).expect("expiry");
+        let reset = ResetCredits {
+            available_count: 2,
+            credits: vec![
+                ResetCreditResponse {
+                    status: Some("available".into()),
+                    granted_at: None,
+                    expires_at: Some(ResetCreditTimestamp::Text("2026-06-01T00:00:00Z".into())),
+                },
+                ResetCreditResponse {
+                    status: Some("used".into()),
+                    granted_at: None,
+                    expires_at: Some(ResetCreditTimestamp::Text("2026-07-03T00:00:00Z".into())),
+                },
+                ResetCreditResponse {
+                    status: Some("AVAILABLE".into()),
+                    granted_at: None,
+                    expires_at: Some(ResetCreditTimestamp::Text("2026-07-08T00:00:00Z".into())),
+                },
+                ResetCreditResponse {
+                    status: None,
+                    granted_at: None,
+                    expires_at: Some(ResetCreditTimestamp::Text("2026-07-09T00:00:00Z".into())),
+                },
+            ],
+        };
+        let details = available_reset_credit_details(&reset, now);
+        assert_eq!(details.credits.len(), 2);
         assert_eq!(
-            expiry,
+            details.credits[0].expires_at,
             DateTime::parse_from_rfc3339("2026-07-08T00:00:00Z")
-                .unwrap()
-                .with_timezone(&Utc)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc))
         );
     }
 
@@ -1003,30 +1101,35 @@ mod tests {
         let reset = ResetCredits {
             available_count: 2,
             credits: vec![
-                ResetCredit {
+                ResetCreditResponse {
                     status: Some("available".into()),
-                    expires_at: Some("2026-07-15T12:00:00Z".into()),
+                    granted_at: None,
+                    expires_at: Some(ResetCreditTimestamp::Text("2026-07-15T12:00:00Z".into())),
                 },
-                ResetCredit {
+                ResetCreditResponse {
                     status: Some("available".into()),
-                    expires_at: Some("2026-07-10T12:00:00Z".into()),
+                    granted_at: None,
+                    expires_at: Some(ResetCreditTimestamp::Text("2026-07-10T12:00:00Z".into())),
                 },
             ],
         };
-        let window = reset_credits_rate_window(&reset, now);
-        assert!(window.is_informational);
+        let named = reset_credits_named_window(&reset, now);
+        assert!(named.window.is_informational);
         assert_eq!(
-            window.reset_description.as_deref(),
+            named.window.reset_description.as_deref(),
             Some("2 reset credits available")
         );
         assert_eq!(
-            window.resets_at,
+            named.window.resets_at,
             Some(
                 DateTime::parse_from_rfc3339("2026-07-10T12:00:00Z")
                     .unwrap()
                     .with_timezone(&Utc)
             )
         );
+        let details = named.reset_credits.expect("reset credit details");
+        assert_eq!(details.credits.len(), 2);
+        assert!(details.credits[0].expires_at < details.credits[1].expires_at);
     }
 
     #[test]
@@ -1038,13 +1141,14 @@ mod tests {
             available_count: 1,
             credits: vec![],
         };
-        let window = reset_credits_rate_window(&reset, now);
-        assert!(window.is_informational);
+        let named = reset_credits_named_window(&reset, now);
+        assert!(named.window.is_informational);
         assert_eq!(
-            window.reset_description.as_deref(),
+            named.window.reset_description.as_deref(),
             Some("1 reset credit available")
         );
-        assert!(window.resets_at.is_none());
+        assert!(named.window.resets_at.is_none());
+        assert_eq!(named.reset_credits.expect("details").available_count, 1);
     }
 
     fn write_codex_home(base_url: &str) -> tempfile::TempDir {
@@ -1081,8 +1185,8 @@ mod tests {
 
         let reset_body = format!(
             r#"{{"available_count":2,"credits":[
-                {{"status":"available","expires_at":"{later}"}},
-                {{"status":"available","expires_at":"{soonest}"}}
+                {{"status":"available","granted_at":"2026-06-02T00:00:00Z","expires_at":"{later}"}},
+                {{"status":"available","granted_at":"2026-06-01T00:00:00Z","expires_at":"{soonest}"}}
             ]}}"#
         );
         let reset_mock = server
@@ -1116,10 +1220,20 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert_eq!(extra.window.resets_at, Some(expected));
+        let details = extra.reset_credits.as_ref().expect("reset credit details");
+        assert_eq!(details.available_count, 2);
+        assert_eq!(details.credits.len(), 2);
+        assert_eq!(details.credits[0].expires_at, Some(expected));
+        assert_eq!(
+            details.credits[0].granted_at,
+            DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc))
+        );
     }
 
     #[tokio::test]
-    async fn fetch_usage_skips_reset_credits_when_available_count_zero() {
+    async fn fetch_usage_attaches_empty_reset_credit_inventory() {
         let mut server = mockito::Server::new_async().await;
 
         let usage_mock = server
@@ -1147,13 +1261,15 @@ mod tests {
         usage_mock.assert_async().await;
         reset_mock.assert_async().await;
 
-        assert!(
-            usage
-                .extra_rate_windows
-                .iter()
-                .all(|w| w.id != "reset-credits"),
-            "available_count=0 must not attach reset-credits"
-        );
+        let extra = usage
+            .extra_rate_windows
+            .iter()
+            .find(|window| window.id == "reset-credits")
+            .expect("empty reset-credit inventory attached");
+        let details = extra.reset_credits.as_ref().expect("reset-credit details");
+        assert_eq!(details.available_count, 0);
+        assert!(details.credits.is_empty());
+        assert!(extra.window.resets_at.is_none());
     }
 
     #[test]
